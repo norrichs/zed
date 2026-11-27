@@ -142,6 +142,10 @@ struct Args {
     /// When directories are provided, recurses into them and shows all changed files in a single multi-diff view.
     #[arg(long, action = clap::ArgAction::Append, num_args = 2, value_names = ["OLD_PATH", "NEW_PATH"], value_hint = clap::ValueHint::AnyPath)]
     diff: Vec<String>,
+    /// Open the git branch diff (changes since the merge base with BASE_REF)
+    /// for the repository at the given path.
+    #[arg(long, value_name = "BASE_REF", conflicts_with = "diff")]
+    branch_diff: Option<String>,
     /// Generate shell completions for Zed
     #[arg(long, value_names = ["SHELL"])]
     completions: Option<Shell>,
@@ -383,6 +387,25 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_branch_diff_flag_parses() {
+        let args = Args::try_parse_from(["zed", "--branch-diff", "origin/main", "/repo"]).unwrap();
+        assert_eq!(args.branch_diff.as_deref(), Some("origin/main"));
+        assert_eq!(args.paths_with_position, vec!["/repo".to_string()]);
+    }
+
+    #[test]
+    fn test_branch_diff_requires_value() {
+        assert!(Args::try_parse_from(["zed", "--branch-diff"]).is_err());
+    }
+
+    #[test]
+    fn test_branch_diff_conflicts_with_diff() {
+        assert!(
+            Args::try_parse_from(["zed", "--branch-diff", "main", "--diff", "a", "b"]).is_err()
+        );
     }
 }
 
@@ -689,6 +712,7 @@ fn run() -> Result<()> {
                     user_data_dir: user_data_dir_for_thread,
                     dev_container: args.dev_container,
                     cwd: env::current_dir().ok(),
+                    branch_diff_base: args.branch_diff.clone(),
                 };
 
                 tx.send(if args.debug_state {

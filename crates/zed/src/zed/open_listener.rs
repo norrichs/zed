@@ -613,6 +613,7 @@ pub async fn handle_cli_request(
             user_data_dir: _,
             dev_container,
             cwd,
+            branch_diff_base,
         } => {
             if !urls.is_empty() {
                 cx.update(|cx| {
@@ -675,6 +676,7 @@ pub async fn handle_cli_request(
                 paths,
                 diff_paths,
                 diff_all,
+                branch_diff_base,
                 open_behavior,
                 responses.as_ref(),
                 wait,
@@ -863,6 +865,7 @@ async fn open_workspaces(
     paths: Vec<String>,
     diff_paths: Vec<[String; 2]>,
     diff_all: bool,
+    branch_diff_base: Option<String>,
     open_behavior: cli::OpenBehavior,
     responses: &dyn CliResponseSink,
     wait: bool,
@@ -931,10 +934,11 @@ async fn open_workspaces(
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect();
 
-                let workspace_failed_to_open = open_local_workspace(
+                let workspace_failed_to_open = open_local_workspace_with_branch_diff(
                     workspace_paths,
                     diff_paths.clone(),
                     diff_all,
+                    branch_diff_base.clone(),
                     open_options,
                     cwd.clone(),
                     responses,
@@ -976,8 +980,35 @@ async fn open_workspaces(
     Ok(())
 }
 
+async fn deploy_branch_diff_for_cli(
+    multi_workspace: &WindowHandle<MultiWorkspace>,
+    path: Option<PathBuf>,
+    base_ref: String,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let path = path.context("--branch-diff needs a path to open")?;
+    let project = multi_workspace.read_with(cx, |multi_workspace, cx| {
+        multi_workspace.workspace().read(cx).project().clone()
+    })?;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    multi_workspace.update(cx, |multi_workspace, window, cx| {
+        multi_workspace.workspace().update(cx, |workspace, cx| {
+            git_ui::branch_diff::BranchDiff::deploy_for_cli(
+                workspace,
+                &path,
+                base_ref.into(),
+                window,
+                cx,
+            )
+        })
+    })?
+}
+
+#[cfg(test)]
 async fn open_local_workspace(
-    mut workspace_paths: Vec<String>,
+    workspace_paths: Vec<String>,
     diff_paths: Vec<[String; 2]>,
     diff_all: bool,
     open_options: workspace::OpenOptions,
@@ -986,7 +1017,38 @@ async fn open_local_workspace(
     app_state: &Arc<AppState>,
     cx: &mut AsyncApp,
 ) -> bool {
+    open_local_workspace_with_branch_diff(
+        workspace_paths,
+        diff_paths,
+        diff_all,
+        None,
+        open_options,
+        cwd,
+        responses,
+        app_state,
+        cx,
+    )
+    .await
+}
+
+/// Like `open_local_workspace`, and then, if `branch_diff_base` is set, opens
+/// the git branch diff against that base for the repository at the first path.
+async fn open_local_workspace_with_branch_diff(
+    mut workspace_paths: Vec<String>,
+    diff_paths: Vec<[String; 2]>,
+    diff_all: bool,
+    branch_diff_base: Option<String>,
+    open_options: workspace::OpenOptions,
+    cwd: Option<PathBuf>,
+    responses: &dyn CliResponseSink,
+    app_state: &Arc<AppState>,
+    cx: &mut AsyncApp,
+) -> bool {
     let user_provided_paths = !workspace_paths.is_empty();
+    let branch_diff_path = workspace_paths
+        .first()
+        .map(PathBuf::from)
+        .or_else(|| cwd.clone());
 
     // When only diff paths are provided (no regular paths), add the CLI's
     // working directory so the workspace opens with the right context.
@@ -1042,6 +1104,18 @@ async fn open_local_workspace(
     };
 
     let mut errored = false;
+    if let Some(base_ref) = branch_diff_base
+        && let Err(error) =
+            deploy_branch_diff_for_cli(&workspace, branch_diff_path, base_ref, cx).await
+    {
+        log::error!("{error:#}");
+        responses
+            .send(CliResponse::Stderr {
+                message: format!("{error:#}"),
+            })
+            .log_err();
+        errored = true;
+    }
     let mut item_release_futures = Vec::new();
     let mut subscriptions = Vec::new();
     // If --wait flag is used with no paths, or a directory, then wait until
@@ -1164,7 +1238,10 @@ pub async fn derive_paths_with_position(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zed::{open_listener::open_local_workspace, tests::init_test};
+    use crate::zed::{
+        open_listener::{open_local_workspace, open_local_workspace_with_branch_diff},
+        tests::init_test,
+    };
     use cli::CliResponse;
     use editor::Editor;
     use futures::poll;
@@ -2718,6 +2795,7 @@ mod tests {
             user_data_dir: None,
             dev_container: false,
             cwd: None,
+            branch_diff_base: None,
         }
     }
 
@@ -2737,6 +2815,7 @@ mod tests {
             user_data_dir: None,
             dev_container: false,
             cwd: None,
+            branch_diff_base: None,
         }
     }
 
@@ -3315,5 +3394,106 @@ mod tests {
         );
         // File opened in existing window
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_open_local_workspace_with_branch_diff(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(
+            path!("/project"),
+            json!({ ".git": {}, "file.txt": "new\n" }),
+        )
+        .await;
+        fs.set_merge_base_content_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("file.txt", "old\n".to_string())],
+        );
+
+        let errored = cx
+            .spawn({
+                let app_state = app_state.clone();
+                |mut cx| async move {
+                    open_local_workspace_with_branch_diff(
+                        vec![path!("/project").to_owned()],
+                        vec![],
+                        false,
+                        Some("develop".to_string()),
+                        workspace::OpenOptions::default(),
+                        None,
+                        &DiscardResponseSink,
+                        &app_state,
+                        &mut cx,
+                    )
+                    .await
+                }
+            })
+            .await;
+
+        assert!(!errored);
+        cx.run_until_parked();
+
+        let multi_workspace = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
+        multi_workspace
+            .update(cx, |multi_workspace, _, cx| {
+                let item = multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .active_item(cx)
+                    .expect("an item should be active");
+                assert!(
+                    item.downcast::<git_ui::branch_diff::BranchDiff>().is_some(),
+                    "active item should be the branch diff"
+                );
+                assert_eq!(item.tab_content_text(0, cx), "Changes since develop");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_open_local_workspace_branch_diff_without_repo_reports_error(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/plain"), json!({ "file.txt": "x\n" }))
+            .await;
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        let errored = cx
+            .spawn({
+                let app_state = app_state.clone();
+                |mut cx| async move {
+                    open_local_workspace_with_branch_diff(
+                        vec![path!("/plain").to_owned()],
+                        vec![],
+                        false,
+                        Some("main".to_string()),
+                        workspace::OpenOptions::default(),
+                        None,
+                        &SyncResponseSender(sender),
+                        &app_state,
+                        &mut cx,
+                    )
+                    .await
+                }
+            })
+            .await;
+
+        assert!(errored);
+        let stderr = receiver
+            .try_iter()
+            .filter_map(|response| match response {
+                CliResponse::Stderr { message } => Some(message),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            stderr.contains("No git repository"),
+            "unexpected stderr: {stderr}"
+        );
     }
 }

@@ -165,6 +165,7 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
             user_data_dir: args.user_data_dir.clone(),
             dev_container: args.dev_container,
             cwd: std::env::current_dir().ok(),
+            branch_diff_base: None,
         }
     };
 
