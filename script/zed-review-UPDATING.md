@@ -9,6 +9,7 @@ This fork adds one CLI flag to Zed, `zed --branch-diff <BASE_REF> <PATH>`, and t
 - `crates/zed/src/zed/open_listener.rs`: opens the branch diff after the workspace opens
 - `crates/zed/src/zed.rs` and `windows_only_instance.rs`: `branch_diff_base: None` in existing request literals
 - `script/zed-review`, `script/zed-review-test`, and this file
+- `script/claude-skill/zed-review/SKILL.md`: the Claude Code skill that drives `zed-review`
 
 ## Rebase onto a new Zed release
 
@@ -36,6 +37,7 @@ rm -rf "/Applications/Zed Dev.app"
 cp -R "target/release/bundle/osx/Zed Dev.app" /Applications/
 ln -sf "/Applications/Zed Dev.app/Contents/MacOS/cli" ~/.local/bin/zed-dev
 ln -sf "$PWD/script/zed-review" ~/.local/bin/zed-review
+ln -sfn "$PWD/script/claude-skill/zed-review" ~/.claude-b/skills/zed-review   # personal Claude profile
 ```
 
 Xcode 27 needs its Metal toolchain installed once: `xcodebuild -downloadComponent MetalToolchain`.
