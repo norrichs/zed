@@ -29,6 +29,7 @@ use project::{
 use settings::{GitDiffBaseSetting, Settings};
 use std::{
     any::{Any, TypeId},
+    path::Path,
     sync::Arc,
 };
 use ui::{DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
@@ -193,6 +194,32 @@ impl BranchDiff {
                 cx,
             )
         });
+    }
+
+    /// Opens the branch diff against `base_ref` for the repository containing
+    /// `path`, as requested by the `--branch-diff` CLI flag.
+    pub fn deploy_for_cli(
+        workspace: &mut Workspace,
+        path: &Path,
+        base_ref: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Result<()> {
+        let project = workspace.project().clone();
+        let repository = project
+            .read(cx)
+            .git_store()
+            .read(cx)
+            .repositories()
+            .values()
+            .filter(|repo| path.starts_with(&repo.read(cx).work_directory_abs_path))
+            .max_by_key(|repo| repo.read(cx).work_directory_abs_path.components().count())
+            .cloned()
+            .ok_or_else(|| anyhow!("No git repository found at {path:?}"))?;
+        Self::deploy_branch_diff_with_base_ref(
+            workspace, project, repository, base_ref, None, None, window, cx,
+        );
+        Ok(())
     }
 
     pub(crate) fn deploy_branch_diff_with_base_ref(
@@ -1259,5 +1286,123 @@ mod tests {
 
         assert_eq!(active_base_ref, "origin/main");
         assert_eq!(base_refs, vec!["origin/main", "topic"]);
+    }
+
+    async fn deploy_for_cli_setup<'a>(
+        cx: &'a mut TestAppContext,
+        roots: &[&str],
+    ) -> (Entity<Workspace>, &'a mut gpui::VisualTestContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        for root in roots {
+            fs.insert_tree(*root, json!({ ".git": {}, "file.txt": "new\n" }))
+                .await;
+            fs.set_merge_base_content_for_repo(
+                &Path::new(root).join(".git"),
+                &[("file.txt", "old\n".to_string())],
+            );
+        }
+        let project =
+            Project::test(fs.clone(), roots.iter().map(|root| Path::new(*root)), cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        (workspace, cx)
+    }
+
+    #[gpui::test]
+    async fn test_deploy_for_cli_opens_branch_diff_with_base(cx: &mut TestAppContext) {
+        let (workspace, cx) = deploy_for_cli_setup(cx, &[path!("/project")]).await;
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                BranchDiff::deploy_for_cli(
+                    workspace,
+                    Path::new(path!("/project")),
+                    "develop".into(),
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        workspace.update(cx, |workspace, cx| {
+            let branch_diff = workspace
+                .active_item_as::<BranchDiff>(cx)
+                .expect("branch diff should be the active item");
+            assert_eq!(
+                branch_diff.read(cx).diff_base(cx),
+                &DiffBase::Merge {
+                    base_ref: "develop".into()
+                }
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_deploy_for_cli_picks_repo_containing_path(cx: &mut TestAppContext) {
+        let (workspace, cx) = deploy_for_cli_setup(cx, &[path!("/a"), path!("/b")]).await;
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                BranchDiff::deploy_for_cli(
+                    workspace,
+                    Path::new(path!("/b/src")),
+                    "main".into(),
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        workspace.update(cx, |workspace, cx| {
+            let branch_diff = workspace
+                .active_item_as::<BranchDiff>(cx)
+                .expect("branch diff should be the active item");
+            let repo = branch_diff
+                .read(cx)
+                .repo(cx)
+                .expect("branch diff has a repo");
+            assert_eq!(
+                repo.read(cx).work_directory_abs_path.as_ref(),
+                Path::new(path!("/b"))
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_deploy_for_cli_errors_without_repo(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/plain"), json!({ "file.txt": "x\n" }))
+            .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/plain"))], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let result = workspace.update_in(cx, |workspace, window, cx| {
+            BranchDiff::deploy_for_cli(
+                workspace,
+                Path::new(path!("/plain")),
+                "main".into(),
+                window,
+                cx,
+            )
+        });
+
+        let error = result.expect_err("no repository should be an error");
+        assert!(
+            error.to_string().contains("No git repository"),
+            "unexpected error: {error}"
+        );
     }
 }
