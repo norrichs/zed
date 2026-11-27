@@ -26,7 +26,7 @@ CACHE_ROOT="${ZED_REVIEW_CACHE_DIR:-$HOME/.cache/zed-review}"
 
 note() { echo "zed-review: $*" >&2; }
 die() { note "$*"; exit 1; }
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 hash_of() { printf '%s' "$1" | git hash-object --stdin | cut -c"1-$2"; }
 resolves() { git rev-parse --verify --quiet "$1^{commit}" >/dev/null; }
@@ -53,6 +53,9 @@ common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
   || die "not inside a git repository"
 main_root="$(cd "$(dirname "$common_dir")" && pwd -P)"
 cd "$main_root"
+# Resolve symlinks (e.g. /tmp -> /private/tmp) so paths match what git reports.
+mkdir -p "$CACHE_ROOT"
+CACHE_ROOT="$(cd "$CACHE_ROOT" && pwd -P)"
 cache_dir="$CACHE_ROOT/$(basename "$main_root")-$(hash_of "$main_root" 8)"
 
 # Folder for a review worktree: sanitized ref (minus "origin/") plus a short hash.

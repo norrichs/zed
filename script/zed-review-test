@@ -223,6 +223,24 @@ test_dry_run() {
   assert_prefix "$OUT" "$ZED_BIN --new --branch-diff main $SB/cache/" stdout
 }
 
+test_symlinked_cache_dir() {
+  mkdir "$SB/cache-real"; ln -s "$SB/cache-real" "$SB/cache-link"
+  export ZED_REVIEW_CACHE_DIR="$SB/cache-link"
+  zr "$SB/work" main feature-x; need_call || return; local p="$CALL_PATH"
+  zr "$SB/work" --list; assert_contains "$OUT" "feature-x" list
+  zr "$SB/work" --cleanup --all
+  assert_eq "$RC" 0 rc
+  ! git -C "$SB/work" worktree list | grep -qv "^$SB/work " || fail "worktree not removed: $(git -C "$SB/work" worktree list)"
+  [[ ! -e "$p" ]] || fail "dir not removed"
+}
+
+test_help_shows_full_usage() {
+  zr "$SB/work" --help
+  assert_eq "$RC" 0 rc
+  assert_contains "$OUT" "--cleanup [REF | --all] [--force]" usage
+  assert_contains "$OUT" "never moved" description
+}
+
 tests=("$@")
 if [[ $# -eq 0 ]]; then
   tests=()
