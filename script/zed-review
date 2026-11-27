@@ -49,14 +49,31 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -z "$dir_arg" ]] || cd "$dir_arg" || die "can't cd to $dir_arg"
-common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
-  || die "not inside a git repository"
-main_root="$(cd "$(dirname "$common_dir")" && pwd -P)"
-cd "$main_root"
+git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
+# The repo's identity (shared by all of its worktrees) keys the cache folder.
+common_dir="$(cd "$(git rev-parse --path-format=absolute --git-common-dir)" && pwd -P)"
+# The working tree we were run from (empty in a bare repo). Refs resolve here
+# and it is the default HEAD.
+top=""
+if top="$(git rev-parse --show-toplevel 2>/dev/null)" && [[ -n "$top" ]]; then
+  top="$(cd "$top" && pwd -P)"
+  cd "$top"
+fi
+
+# Prints "<path>\t<branch-ref-or-empty>" per registered worktree.
+list_worktrees() {
+  git worktree list --porcelain | awk '
+    /^worktree / { if (p != "") print p "\t" b; p = substr($0, 10); b = "" }
+    /^branch /   { b = substr($0, 8) }
+    END          { if (p != "") print p "\t" b }'
+}
+
+repo_name="$(list_worktrees | head -n1 | cut -f1)"
+repo_name="$(basename "${repo_name%.git}")"
 # Resolve symlinks (e.g. /tmp -> /private/tmp) so paths match what git reports.
 mkdir -p "$CACHE_ROOT"
 CACHE_ROOT="$(cd "$CACHE_ROOT" && pwd -P)"
-cache_dir="$CACHE_ROOT/$(basename "$main_root")-$(hash_of "$main_root" 8)"
+cache_dir="$CACHE_ROOT/$repo_name-$(hash_of "$common_dir" 8)"
 
 # Folder for a review worktree: sanitized ref (minus "origin/") plus a short hash.
 worktree_dir_for() {
@@ -64,24 +81,49 @@ worktree_dir_for() {
   echo "$cache_dir/$(printf '%s' "$key" | tr -c 'A-Za-z0-9._-' '-')-$(hash_of "$key" 6)"
 }
 
-# Prints "<path> <branch-ref-or-empty>" per registered worktree.
-list_worktrees() {
-  git worktree list --porcelain | awk '
-    /^worktree / { if (p != "") print p " " b; p = substr($0, 10); b = "" }
-    /^branch /   { b = substr($0, 8) }
-    END          { if (p != "") print p " " b }'
-}
-
 review_worktrees() {
-  list_worktrees | while read -r path _; do
+  list_worktrees | while IFS=$'\t' read -r path _; do
     case "$path" in "$cache_dir"/*) echo "$path" ;; esac
   done
+}
+
+is_registered() { list_worktrees | cut -f1 | grep -qxF "$1"; }
+
+note_if_behind() { # <path> <branch>
+  local behind
+  behind="$(git -C "$1" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)"
+  [[ "$behind" -eq 0 ]] || note "$2 is $behind commits behind its upstream; pull in $1"
+}
+
+# use_review_dir <ref> <attach 0|1>: create or update the review worktree for
+# <ref> and set head_path. A worktree the user has put on a branch is never moved.
+use_review_dir() {
+  local ref="$1" attach="$2" dir current
+  dir="$(worktree_dir_for "$ref")"
+  if ! is_registered "$dir"; then
+    [[ ! -e "$dir" ]] || die "$dir exists but isn't a git worktree; remove it"
+    mkdir -p "$cache_dir"
+    if [[ $attach -eq 1 ]]; then
+      git worktree add --quiet "$dir" "$ref"
+    else
+      git worktree add --quiet --detach "$dir" "$ref"
+    fi
+  elif current="$(git -C "$dir" symbolic-ref -q --short HEAD)"; then
+    note "$dir is on branch $current; leaving it as is"
+  elif [[ -n "$(git -C "$dir" status --porcelain)" ]]; then
+    note "$dir has uncommitted changes; not updating"
+  elif [[ $attach -eq 1 ]]; then
+    git -C "$dir" switch --quiet "$ref"
+  else
+    git -C "$dir" checkout --quiet --detach "$ref"
+  fi
+  head_path="$dir"
 }
 
 git worktree prune
 
 if [[ $mode == list ]]; then
-  list_worktrees | while read -r path branch; do
+  list_worktrees | while IFS=$'\t' read -r path branch; do
     case "$path" in
       "$cache_dir"/*) printf '%s\t%s\n' "$path" "${branch#refs/heads/}" ;;
     esac
@@ -144,42 +186,34 @@ fi
 
 head_path=""
 if [[ -z "$head" ]]; then
-  head_path="$main_root"
+  [[ -n "$top" ]] || die "not in a working tree; pass HEAD"
+  head_path="$top"
 else
   head="$(resolve_ref "$head")"
   if git show-ref --verify --quiet "refs/heads/$head"; then
     # A local branch: use the worktree that has it checked out, if any.
-    while read -r path branch; do
+    while IFS=$'\t' read -r path branch; do
       if [[ "$branch" == "refs/heads/$head" ]]; then head_path="$path"; break; fi
     done < <(list_worktrees)
-    if [[ -n "$head_path" ]]; then
-      if [[ "$head_path" != "$main_root" ]]; then
-        behind="$(git -C "$head_path" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)"
-        [[ "$behind" -eq 0 ]] || note "$head is $behind commits behind its upstream; pull in $head_path"
-      fi
-    else
-      head_path="$(worktree_dir_for "$head")"
-      mkdir -p "$cache_dir"
-      git worktree add --quiet "$head_path" "$head"
-    fi
+    [[ -n "$head_path" ]] || use_review_dir "$head" 1
+    [[ "$head_path" == "$top" ]] || note_if_behind "$head_path" "$head"
   else
-    head_path="$(worktree_dir_for "$head")"
-    if [[ -d "$head_path" ]]; then
-      if [[ -n "$(git -C "$head_path" status --porcelain)" ]]; then
-        note "$head_path has uncommitted changes; not updating"
-      else
-        git -C "$head_path" checkout --quiet --detach "$head"
-      fi
-    else
-      mkdir -p "$cache_dir"
-      git worktree add --quiet --detach "$head_path" "$head"
-    fi
+    use_review_dir "$head" 0
   fi
+fi
+
+# Zed resolves BASE inside HEAD's worktree, so pass a SHA for anything that
+# isn't a branch or tag (e.g. HEAD~3), which would mean something else there.
+zed_base="$base"
+if ! git show-ref --verify --quiet "refs/heads/$base" \
+  && ! git show-ref --verify --quiet "refs/remotes/$base" \
+  && ! git show-ref --verify --quiet "refs/tags/$base"; then
+  zed_base="$(git rev-parse --verify "$base^{commit}")"
 fi
 
 note "${head:-working tree} vs $base (from merge base) at $head_path"
 if [[ $dry_run -eq 1 ]]; then
-  echo "$ZED_BIN --new --branch-diff $base $head_path"
+  echo "$ZED_BIN --new --branch-diff $zed_base $head_path"
 else
-  exec "$ZED_BIN" --new --branch-diff "$base" "$head_path"
+  exec "$ZED_BIN" --new --branch-diff "$zed_base" "$head_path"
 fi

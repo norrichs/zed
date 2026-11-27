@@ -48,6 +48,7 @@ setup_sandbox() {
   cat >"$SB/fakezed" <<EOF
 #!/usr/bin/env bash
 echo "\$*" >>"$SB/zed-calls"
+printf '%s\n' "\${@: -1}" >"$SB/zed-last-path"
 EOF
   chmod +x "$SB/fakezed"
   export ZED_BIN="$SB/fakezed" ZED_REVIEW_CACHE_DIR="$SB/cache"
@@ -64,7 +65,7 @@ zr() {
   CALL=""; CALL_PATH=""
   if [[ $after -gt $before ]]; then
     CALL="$(tail -n1 "$SB/zed-calls")"
-    CALL_PATH="${CALL##* }"
+    CALL_PATH="$(cat "$SB/zed-last-path")"
   fi
 }
 
@@ -239,6 +240,76 @@ test_help_shows_full_usage() {
   assert_eq "$RC" 0 rc
   assert_contains "$OUT" "--cleanup [REF | --all] [--force]" usage
   assert_contains "$OUT" "never moved" description
+}
+
+test_no_head_from_linked_worktree() {
+  g "$SB/work" branch topic origin/topic
+  g "$SB/work" worktree add "$SB/W" topic
+  echo wip >>"$SB/W/file.txt"
+  zr "$SB/W"; need_call || return
+  assert_eq "$CALL_PATH" "$SB/W"
+}
+
+test_submodule_uses_submodule_repo() {
+  git init -q --bare -b main "$SB/lib.git"
+  git clone -q "$SB/lib.git" "$SB/libseed" 2>/dev/null
+  g "$SB/libseed" switch -c main
+  commit_file "$SB/libseed" lib.txt lib "lib"
+  g "$SB/libseed" push origin main
+  git -C "$SB/work" -c protocol.file.allow=always submodule add -q "$SB/lib.git" lib >/dev/null 2>&1
+  zr "$SB/work/lib"; need_call || return
+  assert_eq "$CALL_PATH" "$SB/work/lib"
+}
+
+test_bare_repo_worktree_layout() {
+  git clone -q --bare "$SB/origin.git" "$SB/proj.git" 2>/dev/null
+  g "$SB/proj.git" worktree add "$SB/proj-main" main
+  zr "$SB/proj-main" main develop
+  assert_eq "$RC" 0 "rc (err=$ERR)"
+  need_call || return
+  assert_eq "$(sha "$CALL_PATH" HEAD)" "$(sha "$SB/proj.git" develop)" head
+}
+
+test_local_branch_after_detached_review() {
+  zr "$SB/work" main topic; need_call || return; local p="$CALL_PATH"
+  g "$SB/work" branch topic origin/topic
+  zr "$SB/work" main topic
+  assert_eq "$RC" 0 "rc (err=$ERR)"
+  need_call || return
+  assert_eq "$CALL_PATH" "$p" path
+  assert_eq "$(git -C "$p" symbolic-ref -q HEAD)" refs/heads/topic attached
+}
+
+test_attached_review_worktree_not_redetached() {
+  zr "$SB/work" main feature-x; need_call || return; local p="$CALL_PATH"
+  g "$p" switch -c fx-fix
+  commit_file "$p" fix.txt fix "fix"
+  zr "$SB/work" main feature-x; need_call || return
+  assert_eq "$(git -C "$p" branch --show-current)" fx-fix branch
+  assert_contains "$ERR" "on branch fx-fix"
+}
+
+test_paths_with_spaces() {
+  g "$SB/work" branch topic origin/topic
+  g "$SB/work" worktree add "$SB/other wt" topic
+  zr "$SB/work" main topic
+  assert_eq "$RC" 0 "rc (err=$ERR)"
+  assert_eq "$CALL_PATH" "$SB/other wt"
+  zr "$SB/work" --list
+  assert_eq "$RC" 0 "list rc"
+}
+
+test_head_relative_base_resolved() {
+  commit_file "$SB/work" local.txt local "local work"
+  zr "$SB/work" HEAD~1 feature-x; need_call || return
+  assert_prefix "$CALL" "--new --branch-diff $(sha "$SB/work" HEAD~1) " call
+}
+
+test_stale_local_branch_warned_on_create() {
+  g "$SB/work" branch --track topic origin/topic
+  push_to topic >/dev/null
+  zr "$SB/work" main topic; need_call || return
+  assert_contains "$ERR" "commits behind"
 }
 
 tests=("$@")
