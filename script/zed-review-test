@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2329  # test functions are invoked by name
+# Tests for script/zed-review. Run: script/zed-review-test [test_name...]
+# Each test gets a fresh sandbox: a bare "origin", a "seed" clone used to
+# push changes, and a "work" clone that zed-review runs in. ZED_BIN is a fake
+# that records its arguments.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+ZR="$HERE/zed-review"
+
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com
+export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+
+FAILED=0
+CURRENT=""
+fail() { echo "  $CURRENT: $*"; FAILED=1; TEST_FAILED=1; }
+assert_eq() { [[ "$1" == "$2" ]] || fail "${3:-assert_eq}: expected [$2] got [$1]"; }
+assert_ne() { [[ "$1" != "$2" ]] || fail "${3:-assert_ne}: both [$1]"; }
+assert_contains() { [[ "$1" == *"$2"* ]] || fail "${3:-assert_contains}: [$1] lacks [$2]"; }
+assert_prefix() { [[ "$1" == "$2"* ]] || fail "${3:-assert_prefix}: [$1] lacks prefix [$2]"; }
+
+g() { git -C "$1" "${@:2}" >/dev/null 2>&1; }
+
+commit_file() { # repo file content msg
+  printf '%s\n' "$3" >"$1/$2"
+  g "$1" add "$2"
+  g "$1" commit -m "$4"
+}
+
+setup_sandbox() {
+  SB="$(cd "$(mktemp -d)" && pwd -P)"
+  git init -q --bare -b main "$SB/origin.git"
+  git clone -q "$SB/origin.git" "$SB/seed" 2>/dev/null
+  g "$SB/seed" switch -c main
+  commit_file "$SB/seed" file.txt base "base"
+  g "$SB/seed" push origin main
+  for b in develop feature-x sam/feat sam-feat topic; do
+    g "$SB/seed" switch -c "$b" main
+    commit_file "$SB/seed" "$(echo "$b" | tr / _).txt" "$b" "$b work"
+    g "$SB/seed" push origin "$b"
+  done
+  g "$SB/seed" switch main
+  git clone -q "$SB/origin.git" "$SB/work" 2>/dev/null
+  g "$SB/work" branch develop origin/develop
+  mkdir -p "$SB/work/sub"
+  cat >"$SB/fakezed" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >>"$SB/zed-calls"
+EOF
+  chmod +x "$SB/fakezed"
+  export ZED_BIN="$SB/fakezed" ZED_REVIEW_CACHE_DIR="$SB/cache"
+}
+
+# zr <dir> <args...>: run zed-review in <dir>; sets RC, OUT, ERR, CALL, CALL_PATH
+zr() {
+  local dir="$1" before after; shift
+  before="$( { wc -l <"$SB/zed-calls"; } 2>/dev/null || echo 0)"
+  (cd "$dir" && "$ZR" "$@") >"$SB/out" 2>"$SB/err"
+  RC=$?
+  OUT="$(cat "$SB/out")"; ERR="$(cat "$SB/err")"
+  after="$( { wc -l <"$SB/zed-calls"; } 2>/dev/null || echo 0)"
+  CALL=""; CALL_PATH=""
+  if [[ $after -gt $before ]]; then
+    CALL="$(tail -n1 "$SB/zed-calls")"
+    CALL_PATH="${CALL##* }"
+  fi
+}
+
+push_to() { # branch -> new sha
+  g "$SB/seed" switch "$1"
+  commit_file "$SB/seed" "more-$RANDOM.txt" more "more on $1"
+  g "$SB/seed" push origin "$1"
+  git -C "$SB/seed" rev-parse HEAD
+}
+
+sha() { [[ -n "$1" ]] || { echo "NO-PATH"; return; }; git -C "$1" rev-parse "$2"; }
+# need_call: fail the current test unless the last zr run launched Zed on an existing dir
+need_call() { [[ -n "$CALL_PATH" && -d "$CALL_PATH" ]] || { fail "zed not launched (rc=$RC err=$ERR)"; return 1; }; }
+
+test_default_args() {
+  zr "$SB/work"
+  assert_eq "$RC" 0 rc
+  assert_eq "$CALL" "--new --branch-diff origin/main $SB/work"
+}
+
+test_base_only() {
+  zr "$SB/work" develop
+  assert_eq "$CALL" "--new --branch-diff develop $SB/work"
+  [[ ! -d "$SB/cache" ]] || [[ -z "$(ls -A "$SB/cache")" ]] || fail "worktree created"
+}
+
+test_two_refs_remote_head() {
+  zr "$SB/work" main feature-x; need_call || return
+  assert_eq "$RC" 0 rc
+  assert_prefix "$CALL" "--new --branch-diff main $SB/cache/" call
+  assert_eq "$(sha "$CALL_PATH" HEAD)" "$(sha "$SB/work" origin/feature-x)" head
+  git -C "$CALL_PATH" symbolic-ref -q HEAD >/dev/null && fail "worktree not detached"
+}
+
+test_triple_and_double_dot() {
+  zr "$SB/work" main feature-x; local expect="$CALL"; need_call || return
+  zr "$SB/work" main...feature-x; assert_eq "$CALL" "$expect" triple; need_call || return
+  zr "$SB/work" main..feature-x; assert_eq "$CALL" "$expect" double; need_call || return
+}
+
+test_head_is_current_branch() {
+  g "$SB/work" switch develop
+  zr "$SB/work" main develop; need_call || return
+  assert_eq "$CALL_PATH" "$SB/work"
+}
+
+test_local_branch_attached() {
+  g "$SB/work" branch topic origin/topic
+  zr "$SB/work" main topic; need_call || return
+  assert_eq "$(git -C "$CALL_PATH" symbolic-ref HEAD)" refs/heads/topic
+}
+
+test_branch_in_other_worktree_reused() {
+  g "$SB/work" branch topic origin/topic
+  g "$SB/work" worktree add "$SB/W" topic
+  zr "$SB/work" main topic; need_call || return
+  assert_eq "$CALL_PATH" "$SB/W"
+}
+
+test_rerun_updates_detached() {
+  zr "$SB/work" main feature-x; local p="$CALL_PATH"; need_call || return
+  local new; new="$(push_to feature-x)"
+  zr "$SB/work" main feature-x; need_call || return
+  assert_eq "$CALL_PATH" "$p" path
+  assert_eq "$(sha "$p" HEAD)" "$new" head
+}
+
+test_rerun_dirty_not_updated() {
+  zr "$SB/work" main feature-x; local p="$CALL_PATH" old; old="$(sha "$CALL_PATH" HEAD)"; need_call || return
+  echo dirty >>"$p/file.txt"
+  push_to feature-x >/dev/null
+  zr "$SB/work" main feature-x; need_call || return
+  assert_eq "$(sha "$p" HEAD)" "$old" head
+  assert_contains "$ERR" "has uncommitted changes"
+}
+
+test_attached_behind_not_moved() {
+  g "$SB/work" branch --track topic origin/topic
+  zr "$SB/work" main topic; need_call || return
+  local before; before="$(sha "$SB/work" refs/heads/topic)"
+  push_to topic >/dev/null
+  zr "$SB/work" main topic; need_call || return
+  assert_eq "$(sha "$SB/work" refs/heads/topic)" "$before" ref
+  assert_contains "$ERR" "commits behind"
+}
+
+test_no_fetch() {
+  zr "$SB/work" main feature-x; local p="$CALL_PATH" old; old="$(sha "$CALL_PATH" HEAD)"; need_call || return
+  push_to feature-x >/dev/null
+  zr "$SB/work" --no-fetch main feature-x; need_call || return
+  assert_eq "$(sha "$p" HEAD)" "$old" head
+}
+
+test_main_checkout_untouched() {
+  echo dirt >>"$SB/work/file.txt"; echo new >"$SB/work/untracked.txt"
+  local st br; st="$(git -C "$SB/work" status --porcelain)"; br="$(git -C "$SB/work" branch --show-current)"
+  zr "$SB/work" main feature-x; need_call || return
+  assert_eq "$RC" 0 rc
+  assert_eq "$(git -C "$SB/work" status --porcelain)" "$st" status
+  assert_eq "$(git -C "$SB/work" branch --show-current)" "$br" branch
+}
+
+test_from_subdir_and_from_worktree() {
+  zr "$SB/work" main feature-x; local expect="$CALL" p="$CALL_PATH"; need_call || return
+  zr "$SB/work/sub" main feature-x; assert_eq "$CALL" "$expect" subdir; need_call || return
+  zr "$p" main feature-x; assert_eq "$CALL" "$expect" worktree; need_call || return
+}
+
+test_no_origin_remote() {
+  mkdir "$SB/solo"; git -C "$SB/solo" init -q -b master
+  commit_file "$SB/solo" a.txt a "a"
+  zr "$SB/solo"
+  assert_eq "$RC" 0 rc
+  assert_eq "$CALL" "--new --branch-diff master $SB/solo"
+}
+
+test_slash_ref_folders_distinct() {
+  zr "$SB/work" main sam/feat; local p1="$CALL_PATH"; need_call || return
+  zr "$SB/work" main sam-feat; local p2="$CALL_PATH"; need_call || return
+  assert_ne "$p1" "$p2" paths
+  assert_prefix "$(basename "$p1")" sam-feat- p1
+  assert_prefix "$(basename "$p2")" sam-feat- p2
+}
+
+test_unknown_ref() {
+  zr "$SB/work" main nope
+  assert_eq "$RC" 1 rc
+  assert_contains "$ERR" "unknown ref 'nope'"
+}
+
+test_not_a_repo() {
+  mkdir "$SB/plain"
+  zr "$SB/plain"
+  assert_eq "$RC" 1 rc
+}
+
+test_list_and_cleanup() {
+  zr "$SB/work" main feature-x; local p="$CALL_PATH"; need_call || return
+  zr "$SB/work" --list; assert_contains "$OUT" "$p" list
+  zr "$SB/work" --cleanup feature-x
+  assert_eq "$RC" 0 rc
+  [[ ! -e "$p" ]] || fail "not removed"
+  zr "$SB/work" main feature-x; p="$CALL_PATH"; need_call || return
+  echo dirty >>"$p/file.txt"
+  zr "$SB/work" --cleanup --all
+  assert_eq "$RC" 1 "dirty rc"
+  [[ -e "$p" ]] || fail "dirty worktree removed"
+  zr "$SB/work" --cleanup --all --force
+  [[ ! -e "$p" ]] || fail "force did not remove"
+}
+
+test_dry_run() {
+  zr "$SB/work" --dry-run main feature-x
+  assert_eq "$RC" 0 rc
+  [[ ! -e "$SB/zed-calls" ]] || fail "ZED_BIN was called"
+  assert_prefix "$OUT" "$ZED_BIN --new --branch-diff main $SB/cache/" stdout
+}
+
+tests=("$@")
+if [[ $# -eq 0 ]]; then
+  tests=()
+  while IFS= read -r t; do tests+=("$t"); done < <(declare -F | awk '{print $3}' | grep '^test_' | sed 's/^test_//')
+fi
+for t in "${tests[@]}"; do
+  CURRENT="$t"; TEST_FAILED=0
+  setup_sandbox
+  "test_$t"
+  if [[ $TEST_FAILED -eq 0 ]]; then echo "PASS $t"; else echo "FAIL $t"; fi
+  rm -rf "$SB"
+done
+exit $FAILED

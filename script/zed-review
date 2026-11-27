@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# zed-review: open Zed's git branch diff for any two refs.
+#
+# Usage:
+#   zed-review [-C <dir>] [--no-fetch] [--dry-run] [BASE] [HEAD]
+#   zed-review [-C <dir>] [--no-fetch] [--dry-run] BASE...HEAD   (".." means the same)
+#   zed-review [-C <dir>] --list
+#   zed-review [-C <dir>] --cleanup [REF | --all] [--force]
+#
+# BASE defaults to the remote default branch (origin/HEAD, else origin/main,
+# origin/master, main, master). HEAD defaults to the current working tree.
+# The diff is taken from the merge base of BASE and HEAD, like a PR.
+#
+# A HEAD that isn't checked out is put in a git worktree under
+# $ZED_REVIEW_CACHE_DIR (default ~/.cache/zed-review), so your own checkout is
+# never touched. Local branches are attached; remote branches, tags and SHAs
+# are detached. Re-running updates clean detached worktrees; local branch refs
+# are never moved.
+#
+# Requires the forked Zed CLI with --branch-diff ($ZED_BIN, default zed-dev).
+# Install: ln -sf "$PWD/script/zed-review" ~/.local/bin/zed-review
+set -euo pipefail
+
+ZED_BIN="${ZED_BIN:-zed-dev}"
+CACHE_ROOT="${ZED_REVIEW_CACHE_DIR:-$HOME/.cache/zed-review}"
+
+note() { echo "zed-review: $*" >&2; }
+die() { note "$*"; exit 1; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
+
+hash_of() { printf '%s' "$1" | git hash-object --stdin | cut -c"1-$2"; }
+resolves() { git rev-parse --verify --quiet "$1^{commit}" >/dev/null; }
+
+dir_arg="" fetch=1 dry_run=0 mode=review cleanup_all=0 force=0
+positional=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -C) [[ $# -ge 2 ]] || die "-C needs a directory"; dir_arg="$2"; shift 2 ;;
+    --no-fetch) fetch=0; shift ;;
+    --dry-run) dry_run=1; shift ;;
+    --list) mode=list; shift ;;
+    --cleanup) mode=cleanup; shift ;;
+    --all) cleanup_all=1; shift ;;
+    --force) force=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option $1 (see --help)" ;;
+    *) positional+=("$1"); shift ;;
+  esac
+done
+
+[[ -z "$dir_arg" ]] || cd "$dir_arg" || die "can't cd to $dir_arg"
+common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
+  || die "not inside a git repository"
+main_root="$(cd "$(dirname "$common_dir")" && pwd -P)"
+cd "$main_root"
+cache_dir="$CACHE_ROOT/$(basename "$main_root")-$(hash_of "$main_root" 8)"
+
+# Folder for a review worktree: sanitized ref (minus "origin/") plus a short hash.
+worktree_dir_for() {
+  local key="${1#origin/}"
+  echo "$cache_dir/$(printf '%s' "$key" | tr -c 'A-Za-z0-9._-' '-')-$(hash_of "$key" 6)"
+}
+
+# Prints "<path> <branch-ref-or-empty>" per registered worktree.
+list_worktrees() {
+  git worktree list --porcelain | awk '
+    /^worktree / { if (p != "") print p " " b; p = substr($0, 10); b = "" }
+    /^branch /   { b = substr($0, 8) }
+    END          { if (p != "") print p " " b }'
+}
+
+review_worktrees() {
+  list_worktrees | while read -r path _; do
+    case "$path" in "$cache_dir"/*) echo "$path" ;; esac
+  done
+}
+
+git worktree prune
+
+if [[ $mode == list ]]; then
+  list_worktrees | while read -r path branch; do
+    case "$path" in
+      "$cache_dir"/*) printf '%s\t%s\n' "$path" "${branch#refs/heads/}" ;;
+    esac
+  done
+  exit 0
+fi
+
+if [[ $mode == cleanup ]]; then
+  targets=()
+  if [[ $cleanup_all -eq 1 ]]; then
+    while IFS= read -r p; do targets+=("$p"); done < <(review_worktrees)
+  else
+    [[ ${#positional[@]} -eq 1 ]] || die "--cleanup needs a REF or --all"
+    targets+=("$(worktree_dir_for "${positional[0]}")")
+  fi
+  status=0
+  for p in ${targets[@]+"${targets[@]}"}; do
+    [[ -d "$p" ]] || { note "no review worktree at $p"; status=1; continue; }
+    if [[ $force -eq 0 && -n "$(git -C "$p" status --porcelain)" ]]; then
+      note "$p has uncommitted changes; use --force to remove"
+      status=1
+      continue
+    fi
+    if [[ $force -eq 1 ]]; then git worktree remove --force "$p"; else git worktree remove "$p"; fi
+    note "removed $p"
+  done
+  git worktree prune
+  exit $status
+fi
+
+# --- review ---
+[[ ${#positional[@]} -le 2 ]] || die "too many arguments (see --help)"
+base="${positional[0]:-}" head="${positional[1]:-}"
+if [[ ${#positional[@]} -eq 1 && "$base" == *..* ]]; then
+  head="${base#*..}"; head="${head#.}"; base="${base%%..*}"
+  [[ -n "$base" && -n "$head" ]] || die "expected BASE...HEAD"
+fi
+
+if [[ $fetch -eq 1 ]] && git remote get-url origin >/dev/null 2>&1; then
+  git fetch origin --prune --quiet || note "fetch from origin failed; using local refs"
+fi
+
+# resolve_ref NAME -> prints the ref name to use (NAME or origin/NAME)
+resolve_ref() {
+  if resolves "$1"; then echo "$1"
+  elif resolves "origin/$1"; then echo "origin/$1"
+  else die "unknown ref '$1'"
+  fi
+}
+
+if [[ -z "$base" ]]; then
+  for candidate in "$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)" \
+    origin/main origin/master main master; do
+    if [[ -n "$candidate" ]] && resolves "$candidate"; then base="$candidate"; break; fi
+  done
+  [[ -n "$base" ]] || die "can't determine default branch; pass BASE"
+else
+  base="$(resolve_ref "$base")"
+fi
+
+head_path=""
+if [[ -z "$head" ]]; then
+  head_path="$main_root"
+else
+  head="$(resolve_ref "$head")"
+  if git show-ref --verify --quiet "refs/heads/$head"; then
+    # A local branch: use the worktree that has it checked out, if any.
+    while read -r path branch; do
+      if [[ "$branch" == "refs/heads/$head" ]]; then head_path="$path"; break; fi
+    done < <(list_worktrees)
+    if [[ -n "$head_path" ]]; then
+      if [[ "$head_path" != "$main_root" ]]; then
+        behind="$(git -C "$head_path" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)"
+        [[ "$behind" -eq 0 ]] || note "$head is $behind commits behind its upstream; pull in $head_path"
+      fi
+    else
+      head_path="$(worktree_dir_for "$head")"
+      mkdir -p "$cache_dir"
+      git worktree add --quiet "$head_path" "$head"
+    fi
+  else
+    head_path="$(worktree_dir_for "$head")"
+    if [[ -d "$head_path" ]]; then
+      if [[ -n "$(git -C "$head_path" status --porcelain)" ]]; then
+        note "$head_path has uncommitted changes; not updating"
+      else
+        git -C "$head_path" checkout --quiet --detach "$head"
+      fi
+    else
+      mkdir -p "$cache_dir"
+      git worktree add --quiet --detach "$head_path" "$head"
+    fi
+  fi
+fi
+
+note "${head:-working tree} vs $base (from merge base) at $head_path"
+if [[ $dry_run -eq 1 ]]; then
+  echo "$ZED_BIN --new --branch-diff $base $head_path"
+else
+  exec "$ZED_BIN" --new --branch-diff "$base" "$head_path"
+fi
