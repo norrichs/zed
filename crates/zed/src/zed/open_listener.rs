@@ -990,9 +990,26 @@ async fn deploy_branch_diff_for_cli(
     let project = multi_workspace.read_with(cx, |multi_workspace, cx| {
         multi_workspace.workspace().read(cx).project().clone()
     })?;
-    project
-        .update(cx, |project, cx| project.git_scans_complete(cx))
-        .await;
+    // Wait for the worktree scan and the repository's first git scan, so the
+    // repository exists even when Zed has just started.
+    let scans = project.read_with(cx, |project, cx| {
+        project
+            .worktrees(cx)
+            .filter_map(|worktree| Some(worktree.read(cx).as_local()?.scan_complete()))
+            .collect::<Vec<_>>()
+    });
+    futures::future::join_all(scans).await;
+    let barriers = project.update(cx, |project, cx| {
+        project
+            .repositories(cx)
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|repo| repo.update(cx, |repo, _| repo.barrier()))
+            .collect::<Vec<_>>()
+    });
+    futures::future::join_all(barriers).await;
     multi_workspace.update(cx, |multi_workspace, window, cx| {
         multi_workspace.workspace().update(cx, |workspace, cx| {
             git_ui::branch_diff::BranchDiff::deploy_for_cli(
